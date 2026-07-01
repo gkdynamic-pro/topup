@@ -135,10 +135,9 @@
             margin: 0 auto;
         }
         .helper-text {
-            font-size: 0.95rem;
-            color: #ffb74d;
-            font-weight: bold;
-            margin-top: 12px;
+            font-size: 0.85rem;
+            color: var(--text-secondary);
+            margin-top: 8px;
         }
 
         .progress-container {
@@ -226,32 +225,19 @@
             color: var(--secondary);
         }
 
-        .debug-viewer {
+        .ocr-viewer {
             margin-top: 15px;
             padding: 12px;
             background-color: rgba(0,0,0,0.05);
             border: 1px solid var(--border);
             border-radius: 6px;
-            display: none;
-            text-align: left;
-        }
-        .ocr-text {
             white-space: pre-wrap;
             font-family: 'Courier New', Courier, monospace;
             font-size: 0.85rem;
             max-height: 120px;
             overflow-y: auto;
             color: var(--text-secondary);
-            background: rgba(0,0,0,0.2);
-            padding: 8px;
-            border-radius: 4px;
-        }
-        #debug-canvas {
-            margin-top: 10px;
-            width: 100%;
-            height: auto;
-            border: 1px solid var(--border);
-            background: #fff; /* Ensure we can see the B&W image */
+            display: none;
         }
         
         .actions {
@@ -281,9 +267,7 @@
 
         <div class="preview-container" id="preview-container">
             <canvas id="preview-canvas"></canvas>
-            <div class="helper-text">
-                ⚠️ Important: Draw a box over the SPECIFIC DAY's card before reading!
-            </div>
+            <div class="helper-text">Auto-detected card region. Drag to adjust crop manually if needed.</div>
             
             <div class="actions">
                 <button class="btn" onclick="processScreenshot()">Read Screenshot</button>
@@ -323,16 +307,10 @@
             
             <div class="actions">
                 <button class="btn" onclick="copyFinishTime()">Copy Finish Time</button>
-                <button class="btn btn-outline" onclick="toggleDebug()">Debug Info</button>
+                <button class="btn btn-outline" onclick="toggleOcrText()">View OCR Text</button>
             </div>
-        </div>
-        
-        <!-- Debug Viewer moved out of results to be togglable anytime -->
-        <div class="debug-viewer" id="debug-viewer">
-            <strong>Extracted Text:</strong>
-            <div class="ocr-text" id="ocr-viewer">No text extracted yet.</div>
-            <strong style="display:block; margin-top:10px;">Processed Image (Sent to OCR):</strong>
-            <canvas id="debug-canvas"></canvas>
+            
+            <div class="ocr-viewer" id="ocr-viewer"></div>
         </div>
     </div>
 </div>
@@ -355,10 +333,7 @@
     const progressContainer = document.getElementById('progress-container');
     const resultsSection = document.getElementById('results-section');
     const errorContainer = document.getElementById('error-message');
-    
-    const debugViewer = document.getElementById('debug-viewer');
     const ocrViewer = document.getElementById('ocr-viewer');
-    const debugCanvas = document.getElementById('debug-canvas');
 
     // Setup Event Listeners
     dropZone.addEventListener('click', () => fileInput.click());
@@ -416,7 +391,7 @@
                 
                 previewContainer.style.display = 'block';
                 resultsSection.style.display = 'none';
-                debugViewer.style.display = 'none';
+                ocrViewer.style.display = 'none';
                 hideError();
             };
             img.src = e.target.result;
@@ -424,17 +399,40 @@
         reader.readAsDataURL(file);
     }
 
+    // Auto-detect a bright rectangular area in the image (the attendance card)
     function autoDetectCard() {
         const w = canvas.width;
         const h = canvas.height;
+        ctx.drawImage(currentImage, 0, 0, w, h);
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const data = imgData.data;
         
-        // If it's a small image (already a cropped snippet), select it all by default
-        if (w < 500 && h < 500) {
-            cropBox = { x: 0, y: 0, w: w, h: h };
-        } else {
-            // For large desktop screenshots, force the user to draw a crop box manually
-            // This prevents reading the entire screen and grabbing wrong data.
-            cropBox = null;
+        let minX = w, minY = h, maxX = 0, maxY = 0;
+        let found = false;
+        
+        for(let y = 0; y < h; y += 10) {
+            for(let x = 0; x < w; x += 10) {
+                let i = (y * w + x) * 4;
+                let brightness = (data[i] + data[i+1] + data[i+2]) / 3;
+                if (brightness > 200) { // Check for bright pixels
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                    found = true;
+                }
+            }
+        }
+        
+        // Use auto-crop if a reasonable box is found
+        if (found && (maxX - minX) > 100 && (maxY - minY) > 100 && (maxX - minX) < w * 0.95) {
+            const padding = 15;
+            cropBox = {
+                x: Math.max(0, minX - padding),
+                y: Math.max(0, minY - padding),
+                w: Math.min(w - minX, maxX - minX + padding * 2),
+                h: Math.min(h - minY, maxY - minY + padding * 2)
+            };
         }
     }
 
@@ -495,15 +493,9 @@
 
     // Image Preprocessing Pipeline for OCR
     function preprocessForOCR(sourceRect) {
-        let cw = sourceRect.w || canvas.width;
-        let ch = sourceRect.h || canvas.height;
-        
-        // Capping upscale to prevent massive canvases crashing the browser
-        let scale = 5;
-        if (cw * scale > 2000) {
-            scale = Math.max(1, 2000 / cw);
-        }
-        
+        const scale = 5; // upscale 5x
+        const cw = sourceRect.w || canvas.width;
+        const ch = sourceRect.h || canvas.height;
         const cx = sourceRect.x || 0;
         const cy = sourceRect.y || 0;
         
@@ -518,17 +510,15 @@
         let imgData = pCtx.getImageData(0, 0, procCanvas.width, procCanvas.height);
         let data = imgData.data;
         
-        // 1. Grayscale using Math.min(R,G,B)
-        // This is a robust trick to ensure any colored text (yellow, blue) on a white 
-        // background becomes very dark, preventing it from disappearing during thresholding.
+        // 1. Grayscale
         for (let i = 0; i < data.length; i += 4) {
             let r = data[i], g = data[i+1], b = data[i+2];
-            let gray = Math.min(r, g, b);
+            let gray = 0.299*r + 0.587*g + 0.114*b;
             data[i] = data[i+1] = data[i+2] = gray;
         }
         
-        // 2. Increase Contrast (Stretch)
-        const contrast = 70; 
+        // 2. Increase Contrast
+        const contrast = 50; 
         const factor = (259 * (contrast + 255)) / (255 * (259 - contrast));
         for (let i = 0; i < data.length; i += 4) {
             let val = factor * (data[i] - 128) + 128;
@@ -586,28 +576,14 @@
             showError("Please upload or paste an image first.");
             return;
         }
-        
-        let rect = cropBox;
-        if (!rect) {
-            if (canvas.width > 600 || canvas.height > 600) {
-                showError("Error: Image is too large. Please draw a crop box around the specific day's card before reading!");
-                return;
-            }
-            rect = { x: 0, y: 0, w: canvas.width, h: canvas.height };
-        }
-        
         hideError();
         resultsSection.style.display = 'none';
-        debugViewer.style.display = 'none';
+        ocrViewer.style.display = 'none';
         progressContainer.style.display = 'block';
         
         try {
+            let rect = cropBox || { x: 0, y: 0, w: canvas.width, h: canvas.height };
             let procCanvas = preprocessForOCR(rect);
-            
-            // Render debug canvas
-            debugCanvas.width = procCanvas.width;
-            debugCanvas.height = procCanvas.height;
-            debugCanvas.getContext('2d').drawImage(procCanvas, 0, 0);
             
             updateProgress(10, 'Initializing OCR Engine...');
             
@@ -632,7 +608,7 @@
             updateProgress(100, 'Processing complete');
             setTimeout(() => { progressContainer.style.display = 'none'; }, 500);
             
-            ocrViewer.textContent = text || "No text found!";
+            ocrViewer.textContent = text;
             parseAndCalculate(text);
         } catch (e) {
             showError("OCR Error: " + e.message);
@@ -662,7 +638,7 @@
             let text = normalizeOCR(rawText);
             
             // Extract Worked duration (e.g. 07h 37m)
-            let workedMatch = text.match(/(\d{1,2})\s*[hH]\s*(\d{1,2})\s*[mM]/);
+            let workedMatch = text.match(/(?:^|\s|:)(\d{1,2})\s*[hH]\s*(\d{1,2})\s*[mM]/);
             if (!workedMatch) throw new Error("Worked duration not found (e.g. 07h 37m)");
             
             let workedH = parseInt(workedMatch[1], 10);
@@ -676,10 +652,11 @@
                 times.push(match);
             }
             
-            if (times.length === 0) throw new Error("Time not found (e.g. 11:08 AM)");
+            if (times.length === 0) throw new Error("Time not found");
+            if (times.length < 2) throw new Error("Could not find OUT time (found only 1 time). Please re-crop.");
             
-            // Use the last available time on the card as the "Continue From" time
-            let outMatch = times[times.length - 1]; 
+            let outMatch = times[1];
+            if (times.length > 2) outMatch = times[1]; // default to 2nd time
             
             let outH = parseInt(outMatch[1], 10);
             let outM = parseInt(outMatch[2], 10);
@@ -714,7 +691,7 @@
             
         } catch (e) {
             showError(e.message);
-            debugViewer.style.display = 'block'; // Show debug panel on error
+            ocrViewer.style.display = 'block'; // Show raw text to help debug
         }
     }
 
@@ -723,7 +700,7 @@
         cropBox = null;
         previewContainer.style.display = 'none';
         resultsSection.style.display = 'none';
-        debugViewer.style.display = 'none';
+        ocrViewer.style.display = 'none';
         hideError();
         fileInput.value = "";
     }
@@ -735,8 +712,8 @@
         });
     }
 
-    function toggleDebug() {
-        debugViewer.style.display = debugViewer.style.display === 'none' ? 'block' : 'none';
+    function toggleOcrText() {
+        ocrViewer.style.display = ocrViewer.style.display === 'none' ? 'block' : 'none';
     }
 </script>
 
